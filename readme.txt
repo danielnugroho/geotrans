@@ -120,8 +120,23 @@ Author
 Daniel Adi Nugroho
 Email: dnugroho@gmail.com
 
+Testing
+-------
+
+Run the automated tests from the repository folder (needs pytest; point
+cloud tests also need PDAL and laspy and are skipped without them):
+
+    python -m pytest tests
+
 Version History
 --------------
+
+1.2.0 (2026-12-17)
++ Fixed GeoTIFF transformation: exact inverse transformation (old versions
+  shifted rasters, e.g. ~69 mm for an MGA94 to local grid Helmert)
++ GeoTIFF output keeps the full extent and no longer carries the source CRS label
++ LAS/LAZ output keeps the input LAS version and point format
++ Added automated tests (tests/)
 
 1.1.2 (2025-02-16)
 + Prepopulate processing output text pane with copyright and license information

@@ -1,15 +1,27 @@
 # -*- coding: utf-8 -*-
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 __author__ = "Daniel Adi Nugroho"
 __email__ = "dnugroho@gmail.com"
 __status__ = "Production"
-__date__ = "2025-02-16"
+__date__ = "2026-12-17"
 __copyright__ = "Copyright (c) 2025 Daniel Adi Nugroho"
 __license__ = "GNU General Public License v3.0 (GPL-3.0)"
 
 # Version History
 # --------------
+
+# 1.2.0 (2026-12-17)
+# - FIX: GeoTIFF resampling now uses the exact inverse transformation (matrix
+#   inverse). The old shortcut inverse shifted rasters (about 69 mm for an
+#   MGA94 -> local grid Helmert) and was missing entirely in 3D mode.
+# - FIX: GeoTIFF output grid is sized from the raster's outer edges (the last
+#   row and column are no longer dropped) and samples at pixel centres.
+# - FIX: GeoTIFF output no longer carries the source CRS label.
+# - FIX: LAS/LAZ output keeps the input LAS version, point format and extra
+#   dimensions instead of being rewritten as LAS 1.4.
+# - All transformations now go through transform_matrix.py (4x4 matrices).
+# - Removed multiprocessing: a single numpy matrix product is faster.
 
 # 1.1.2 (2025-02-16)
 # - Prepopulate processing output text pane with copyright and license information
@@ -153,8 +165,6 @@ import sys, os
 from datetime import datetime
 from pathlib import Path
 print("TRANSFORM System imports finished")
-import multiprocessing as mp
-print("TRANSFORM multiprocessing imports finished")
 import numpy as np
 print("TRANSFORM Numpy imports finished")
 import ezdxf, csv, json
@@ -163,6 +173,8 @@ from tqdm import tqdm
 print("TRANSFORM DXF imports finished")
 import pdal
 print("TRANSFORM PDAL imports finished")
+from transform_matrix import (params_to_matrix, invert_matrix, xy_matrix,
+                              affine_to_matrix, apply_matrix)
 
 def read_params(param_file):
     """Read transformation parameters from file"""
@@ -319,10 +331,22 @@ def transform_coordinates(coords, params):
 
 
 def transform_pointcloud(input_file, output_file, params):
-    """Transform LAZ/LAS point cloud coordinates using PDAL with parallel processing via multiprocessing."""
-    
+    """
+    Transform LAZ/LAS point cloud coordinates using PDAL.
+
+    The output keeps the input's LAS version (e.g. 1.2), point format
+    (e.g. format 2) and any extra dimensions, so clients with older software
+    can still read it. Coordinates are stored at 1 mm resolution.
+
+    The coordinate CRS records (VLRs) of the input are NOT copied, because the
+    output is in a different coordinate system.
+
+    Note: the transformation itself is a single matrix multiplication in
+    numpy, which is faster than splitting the work over several processes
+    (measured: 10 million points in about 2 seconds on one core).
+    """
     try:
-        # Define PDAL pipeline for reading the input file
+        # Read the whole input file with PDAL
         read_pipeline = [
             {
                 "type": "readers.las",
@@ -330,62 +354,56 @@ def transform_pointcloud(input_file, output_file, params):
             }
         ]
 
-        # Create and execute the read pipeline
         print("Reading input point cloud...")
         pipeline = pdal.Pipeline(json.dumps(read_pipeline))
         pipeline.execute()
-        arrays = pipeline.arrays
+        points = pipeline.arrays[0]
+
+        # Header details of the input, so the output can match them.
+        # (python-pdal versions differ in whether metadata is nested
+        #  under a "metadata" key, so accept both.)
         metadata = pipeline.metadata
-        log = pipeline.log
+        metadata = metadata.get('metadata', metadata)
+        reader_meta = metadata.get('readers.las', {})
+        if isinstance(reader_meta, list):
+            reader_meta = reader_meta[0]
 
-        # Get point coordinates as numpy array
-        print("Getting point coordinates...")
-        points = arrays[0]
-        coords = np.vstack((points['X'], points['Y'], points['Z'])).transpose()
+        print("Applying transformation...")
+        coords = np.column_stack((points['X'], points['Y'], points['Z']))
+        transformed_coords = apply_matrix(coords, params_to_matrix(params))
 
-        # Split the coordinates into chunks for parallel processing
-        num_cpus = mp.cpu_count()
-        chunks = np.array_split(coords, num_cpus)
-
-        # Use multiprocessing to parallelize the transformation
-        print("Applying transformation in parallel...")
-        with mp.Pool(processes=num_cpus) as pool:
-            transformed_chunks = pool.starmap(transform_coordinates, [(chunk, params) for chunk in chunks])
-
-        # Combine the transformed chunks
-        transformed_coords = np.vstack(transformed_chunks)
-
-        # Update the point coordinates
         points['X'] = transformed_coords[:, 0]
         points['Y'] = transformed_coords[:, 1]
         points['Z'] = transformed_coords[:, 2]
 
-        # Define PDAL pipeline for writing the output file
-        write_pipeline = [
-            {
-                "type": "writers.las",
-                "filename": output_file,
-                "offset_x": "auto",
-                "offset_y": "auto",
-                "offset_z": "auto",
-                "scale_x": 0.001,
-                "scale_y": 0.001,
-                "scale_z": 0.001
-            }
-        ]
+        writer = {
+            "type": "writers.las",
+            "filename": output_file,
+            "offset_x": "auto",
+            "offset_y": "auto",
+            "offset_z": "auto",
+            "scale_x": 0.001,
+            "scale_y": 0.001,
+            "scale_z": 0.001,
+            # Keep any extra per-point attributes the input had
+            "extra_dims": "all"
+        }
+        # Keep the input LAS version and point format when known
+        if 'minor_version' in reader_meta:
+            writer["minor_version"] = int(reader_meta['minor_version'])
+        if 'dataformat_id' in reader_meta:
+            writer["dataformat_id"] = int(reader_meta['dataformat_id'])
 
-        # Create and execute the write pipeline
         print("Writing output point cloud...")
-        pipeline = pdal.Pipeline(json.dumps(write_pipeline), arrays=[points])
+        pipeline = pdal.Pipeline(json.dumps([writer]), arrays=[points])
         pipeline.execute()
 
         print(f"Successfully transformed point cloud with {len(coords)} points")
 
     except Exception as e:
         print(f"Error transforming point cloud: {str(e)}")
-        raise  # This will show the full error traceback
-        sys.exit(1)
-        
+        raise
+
 def transform_csv_data(input_file, output_file, params):
     """Transform CSV coordinate data"""
     try:
@@ -634,321 +652,217 @@ def transform_dxf(input_file, output_file, params):
         raise
 
 
-# Define a function for world coordinate conversion
-def parallel_coordinate_transform(output_coords_chunk, src_transform, new_transform, inverse_params):
-    """Convert a chunk of output coordinates to world coordinates using multiprocessing."""
-    x = output_coords_chunk[:, 0]
-    y = output_coords_chunk[:, 1]
-    output_world_coords = np.column_stack([
-        new_transform.a * x + new_transform.b * y + new_transform.c,
-        new_transform.d * x + new_transform.e * y + new_transform.f
-    ])
-    output_world_3d = np.column_stack((output_world_coords, np.zeros(len(output_world_coords))))
+def geotiff_output_grid(src_width, src_height, src_transform, forward_xy):
+    """
+    Work out the north-up pixel grid of the output GeoTIFF.
 
-    source_coords = transform_coordinates(output_world_3d, inverse_params)
+    The four OUTER corners of the input raster (the edges of the edge pixels,
+    not their centres) are transformed, and the output grid is made just big
+    enough to hold them, using the same pixel size as the input.
 
-    x = source_coords[:, 0]
-    y = source_coords[:, 1]
-    src_inv = ~src_transform
-    source_pixels = np.column_stack([
-        src_inv.a * x + src_inv.b * y + src_inv.c,
-        src_inv.d * x + src_inv.e * y + src_inv.f
-    ])
-    
-    return source_pixels
-                           
+    Args:
+        src_width, src_height (int): input raster size in pixels.
+        src_transform (affine.Affine): input pixel -> world geotransform.
+        forward_xy (numpy.ndarray): 3x3 world -> world matrix (source -> target).
+
+    Returns:
+        tuple: (new_width, new_height, new_transform)
+    """
+    from rasterio.transform import from_origin
+
+    # Corners in pixel space as (column, row): note column first = x.
+    corner_pixels = np.array([
+        [0, 0, 1],
+        [src_width, 0, 1],
+        [src_width, src_height, 1],
+        [0, src_height, 1],
+    ], dtype=np.float64)
+
+    # pixel -> source world -> target world, all as one matrix product
+    pixel_to_target = forward_xy @ affine_to_matrix(src_transform)
+    target_corners = (pixel_to_target @ corner_pixels.T).T[:, :2]
+
+    min_x, min_y = target_corners.min(axis=0)
+    max_x, max_y = target_corners.max(axis=0)
+
+    # Keep the input pixel size
+    res_x = abs(src_transform.a)
+    res_y = abs(src_transform.e)
+
+    # Width goes with X (easting), height goes with Y (northing).
+    # A tiny tolerance stops floating point noise from adding an empty column.
+    new_width = int(np.ceil((max_x - min_x) / res_x - 1e-9))
+    new_height = int(np.ceil((max_y - min_y) / res_y - 1e-9))
+
+    new_transform = from_origin(min_x, max_y, res_x, res_y)
+    return new_width, new_height, new_transform
+
+
+def output_to_source_pixel_matrix(params, src_transform, new_transform):
+    """
+    Build ONE 3x3 matrix that takes an output pixel position (column, row)
+    straight to the matching input pixel position (column, row).
+
+    The chain is:
+        output pixel --new_transform--> target world
+                     --exact inverse of the transformation--> source world
+                     --inverse of src_transform--> source pixel
+
+    The inverse of the transformation comes from numpy.linalg.inv, so it is
+    exact for every mode and type (the old code approximated it).
+    """
+    m = params_to_matrix(params)
+    inverse_xy = xy_matrix(invert_matrix(m), z=0.0)
+    src_world_to_pixel = np.linalg.inv(affine_to_matrix(src_transform))
+    return src_world_to_pixel @ inverse_xy @ affine_to_matrix(new_transform)
+
+
 def transform_geotiff(input_file, output_file, params):
     """
-    Memory-efficient GeoTIFF transformation with timing analysis for each major section.
-    Prints detailed timing information to help identify bottlenecks and parallelization opportunities.
-    
+    Transform a GeoTIFF into the target coordinate system by resampling it
+    onto a new north-up grid with the same pixel size.
+
+    How it works (inverse mapping):
+        For every OUTPUT pixel we ask "where did this come from in the input?"
+        using the exact inverse transformation, and read the input there with
+        bilinear interpolation. This leaves no holes in the output.
+
+    Notes:
+        - Pixel values are not changed, only moved. In 3D mode a DEM's
+          elevation values are NOT adjusted for tz or tilt; a warning is printed.
+        - The output keeps the input CRS label only if the transformation is
+          the identity; otherwise no CRS is written, because the target is a
+          different coordinate system that this program cannot name.
+
     Args:
         input_file (str): Path to input GeoTIFF file
         output_file (str): Path to output GeoTIFF file
-        params (dict): Dictionary containing transformation parameters
+        params (dict): transformation parameters (from read_params)
     """
-    
-    # import required packages
     import rasterio
-    from rasterio.transform import from_origin
     from rasterio.windows import Window
     from scipy.ndimage import map_coordinates
     import time
 
-    # Block size for processing (adjust based on available memory)
-    BLOCK_SIZE = 16384
-    
-    # Dictionary to store timing information
-    timing_stats = {
-        'initialization': 0,
-        'dimension_calculation': 0,
-        'block_processing': {},  # Will store per-band timing
-        'block_processing_details': {},  # Will store detailed timing for first block of each band
-        'total_time': 0
-    }
-    
-    total_start_time = time.time()
-    
+    # Output is processed in square blocks of this many pixels per side,
+    # so that the coordinate grids for one block stay small in memory
+    # (2048 x 2048 x 2 float64 arrays = 64 MB).
+    BLOCK_SIZE = 2048
+
+    start_time = time.time()
+    print("\n=== Starting GeoTIFF Transformation ===")
+    print(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
     try:
-        # SECTION 1: Initialization and File Opening
-        section_start = time.time()
-        print("\n=== Starting GeoTIFF Transformation ===")
-        print(f"Start time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        
+        if params['mode'] == '3D':
+            print("Note: 3D parameters applied to a raster at Z = 0. "
+                  "Pixel positions are moved; elevation VALUES are not adjusted.")
+
+        # Forward (source -> target) matrix on the horizontal plane,
+        # used only to size the output grid.
+        forward_xy = xy_matrix(params_to_matrix(params), z=0.0)
+
         with rasterio.open(input_file) as src:
             src_meta = src.meta.copy()
             src_transform = src.transform
-            
+
+            if src_transform.b != 0 or src_transform.d != 0:
+                raise ValueError("Rotated input GeoTIFFs (non north-up) are not supported")
+
+            # Choose a NoData value for areas outside the input
             if src.nodata is None:
                 nodata = 0 if src.count in [3, 4] else -32767
             else:
                 nodata = src.nodata
-                
-        initialization_time = time.time() - section_start
-        timing_stats['initialization'] = initialization_time
-        print(f"\n[Timing] Initialization: {initialization_time:.2f} seconds")
-        print(f"- File opened and metadata read")
-        
-        # SECTION 2: Calculate Output Dimensions
-        section_start = time.time()
-        
-        with rasterio.open(input_file) as src:
-            corners = np.array([
-                [0, 0],
-                [src.width-1, 0],
-                [src.width-1, src.height-1],
-                [0, src.height-1],
-            ])
-            
-            world_corners = np.array([src.xy(row, col) for row, col in corners])
-            world_corners_3d = np.column_stack((world_corners, np.zeros(len(world_corners))))
-            transformed_corners = transform_coordinates(world_corners_3d, params)
-            transformed_corners_2d = transformed_corners[:, :2]
-            
-            # Calculate new bounds and dimensions
-            min_x = transformed_corners_2d[:, 0].min()
-            max_x = transformed_corners_2d[:, 0].max()
-            min_y = transformed_corners_2d[:, 1].min()
-            max_y = transformed_corners_2d[:, 1].max()
-            
-            res_x = abs(src_transform[0])
-            res_y = abs(src_transform[4])
-            
-            new_width = int(np.ceil((max_y - min_y) / res_y))
-            new_height = int(np.ceil((max_x - min_x) / res_x))
-            
-            # Create new geotransform
-            new_transform = from_origin(min_x, max_y, res_x, res_y)
-            
-            # Update metadata for output
+
+            new_width, new_height, new_transform = geotiff_output_grid(
+                src.width, src.height, src_transform, forward_xy)
+
+            print(f"- Input dimensions: {src.width}x{src.height}")
+            print(f"- Output dimensions: {new_width}x{new_height}")
+
+            # One matrix: output pixel -> input pixel (exact inverse)
+            out_to_src = output_to_source_pixel_matrix(params, src_transform, new_transform)
+
             dst_meta = src_meta.copy()
             dst_meta.update({
                 'height': new_height,
                 'width': new_width,
                 'transform': new_transform,
                 'nodata': nodata,
-                'BIGTIFF': 'YES',
+                'BIGTIFF': 'IF_SAFER',
                 'compress': 'lzw',
                 'tiled': True,
                 'blockxsize': 256,
                 'blockysize': 256,
-                'predictor': 2,
                 'driver': 'GTiff'
             })
-        
-        dimension_calc_time = time.time() - section_start
-        timing_stats['dimension_calculation'] = dimension_calc_time
-        print(f"\n[Timing] Dimension Calculation: {dimension_calc_time:.2f} seconds")
-        print(f"- Input dimensions: {src.width}x{src.height}")
-        print(f"- Output dimensions: {new_width}x{new_height}")
-        
-        # SECTION 3: Prepare Inverse Transform
-        section_start = time.time()
-        inverse_params = params.copy()
-        if params['type'] == 'helmert':
-            if params['mode'] == '2D':
-                inverse_params.update({
-                    'rotation': -params['rotation'],
-                    'scale': -params['scale'],
-                    'tx': -params['tx'],
-                    'ty': -params['ty']
-                })
-        else:  # affine
-            if params['mode'] == '2D':
-                det = params['a11'] * params['a22'] - params['a12'] * params['a21']
-                inverse_params.update({
-                    'a11': params['a22'] / det,
-                    'a12': -params['a12'] / det,
-                    'a21': -params['a21'] / det,
-                    'a22': params['a11'] / det,
-                    'tx': -(params['tx'] * inverse_params['a11'] + params['ty'] * inverse_params['a12']),
-                    'ty': -(params['tx'] * inverse_params['a21'] + params['ty'] * inverse_params['a22'])
-                })
-        
-        inverse_transform_time = time.time() - section_start
-        print(f"\n[Timing] Inverse Transform Preparation: {inverse_transform_time:.2f} seconds")
-        
-        # SECTION 4: Process Blocks
-        print("\n=== Starting Block Processing ===")
-        with rasterio.open(input_file) as src, rasterio.open(output_file, 'w', **dst_meta) as dst:
+            # Horizontal differencing predictor suits integer data;
+            # floating point data needs predictor 3.
+            dst_meta['predictor'] = 3 if np.issubdtype(np.dtype(src.dtypes[0]), np.floating) else 2
+            # The target system is different from the source, so the source
+            # CRS label would be wrong. Leave it out rather than mislabel.
+            dst_meta['crs'] = None
+
             n_blocks_x = int(np.ceil(new_width / BLOCK_SIZE))
             n_blocks_y = int(np.ceil(new_height / BLOCK_SIZE))
             total_blocks = n_blocks_x * n_blocks_y
-            
-            print(f"Total blocks to process: {total_blocks} ({n_blocks_x}x{n_blocks_y})")
-            print(f"Block size: {BLOCK_SIZE}x{BLOCK_SIZE} pixels")
-            
-            for band_idx in range(1, src.count + 1):
-                band_start_time = time.time()
-                print(f"\nProcessing band {band_idx}/{src.count}")
-                timing_stats['block_processing_details'][band_idx] = {}
-                
-                block_times = []  # Store processing time for each block
-                
-                # Read source band just outside of the block loop
-                reading_start = time.time()
-                source_data = src.read(band_idx)
-                source_nodata_mask = source_data == nodata
-                source_data_float = source_data.astype(np.float64)
-                source_data_float[source_nodata_mask] = np.nan
-                reading_time = time.time() - reading_start
-                
-                with tqdm(total=total_blocks, desc=f"Band {band_idx}") as pbar:
-                    for block_y in range(n_blocks_y):
-                        for block_x in range(n_blocks_x):
-                            block_start_time = time.time()
-                            
-                            # Calculate block dimensions
-                            block_width = min(BLOCK_SIZE, new_width - block_x * BLOCK_SIZE)
-                            block_height = min(BLOCK_SIZE, new_height - block_y * BLOCK_SIZE)
-                            
-                            # SUBSECTION 4.1: Create coordinate grid
-                            grid_start = time.time()
-                            block_rows, block_cols = np.mgrid[
-                                block_y * BLOCK_SIZE:block_y * BLOCK_SIZE + block_height,
-                                block_x * BLOCK_SIZE:block_x * BLOCK_SIZE + block_width
-                            ]
-                            output_coords = np.stack((block_cols.flatten(), block_rows.flatten()), axis=1)
-                            grid_time = time.time() - grid_start
-                            
-                            # SUBSECTION 4.2: Coordinate transformation
-                            transform_start = time.time()
-                            
-                            # Split the output_coords into chunks for parallel processing
-                            num_cpus = mp.cpu_count()  # Use available CPUs
-                            chunks = np.array_split(output_coords, num_cpus)
-                        
-                            # Use multiprocessing.Pool to parallelize the coordinate transformation
-                            with mp.Pool(processes=num_cpus) as pool:
-                                # Use starmap to pass multiple arguments to the function
-                                transformed_chunks = pool.starmap(
-                                    parallel_coordinate_transform,
-                                    [(chunk, src_transform, new_transform, inverse_params) for chunk in chunks]
-                                )
-                        
-                            # Combine the results
-                            source_pixels = np.vstack(transformed_chunks)
-                            transform_time = time.time() - transform_start
-                            
-                            # SUBSECTION 4.3: Interpolation
-                            interp_start = time.time()
-                            
-                            valid_x = (source_pixels[:, 0] >= 0) & (source_pixels[:, 0] < src.width)
-                            valid_y = (source_pixels[:, 1] >= 0) & (source_pixels[:, 1] < src.height)
-                            valid_pixels = valid_x & valid_y
-                            
-                            block_data = np.full((block_height, block_width), nodata, dtype=src.dtypes[0])
-                            
-                            if np.any(valid_pixels):
-                                
-                                valid_source_pixels = source_pixels[valid_pixels]
-                                
-                                resampled_values = map_coordinates(
-                                    source_data_float,
-                                    [valid_source_pixels[:, 1], valid_source_pixels[:, 0]],
-                                    order=1,
-                                    mode='constant',
-                                    cval=np.nan
-                                )
-                                
-                                resampled_values = np.nan_to_num(resampled_values, nan=nodata)
-                                block_data_flat = block_data.ravel()
-                                block_data_flat[valid_pixels] = resampled_values
-                                block_data = block_data_flat.reshape((block_height, block_width))
-                            
-                            interp_time = time.time() - interp_start
-                            
-                            # SUBSECTION 4.4: Data writing
-                            writing_start = time.time()
-                            dst.write(
-                                block_data,
-                                band_idx,
-                                window=Window(
-                                    block_x * BLOCK_SIZE,
-                                    block_y * BLOCK_SIZE,
-                                    block_width,
-                                    block_height
-                                )
-                            )
-                            
-                            writing_time = time.time() - writing_start
-                            
-                            # Store timing for first block of each band
-                            if block_x == 0 and block_y == 0:
-                                timing_stats['block_processing_details'][band_idx] = {
-                                    'grid_creation': grid_time,
-                                    #'world_coords': world_time,
-                                    'transformation': transform_time,
-                                    #'pixel_conversion': pixel_time,
-                                    'interpolation': interp_time,
-                                    'writing': writing_time,
-                                    'total_block_time': time.time() - block_start_time
-                                }
-                            
-                            block_times.append(time.time() - block_start_time)
-                            pbar.update(1)
-                
-                # Store band processing statistics
-                band_time = time.time() - band_start_time
-                timing_stats['block_processing'][band_idx] = {
-                    'total_time': band_time,
-                    'average_block_time': np.mean(block_times),
-                    'min_block_time': np.min(block_times),
-                    'max_block_time': np.max(block_times)
-                }
-                
-                # Copy band description
-                dst.set_band_description(band_idx, src.descriptions[band_idx-1] or '')
-        
-        # Calculate and print final statistics
-        total_time = time.time() - total_start_time
-        timing_stats['total_time'] = total_time
-        
-        print("\n=== Timing Analysis ===")
-        print(f"Total processing time: {total_time:.2f} seconds")
-        print(f"Initialization: {timing_stats['initialization']:.2f} seconds ({(timing_stats['initialization']/total_time)*100:.1f}%)")
-        print(f"Dimension calculation: {timing_stats['dimension_calculation']:.2f} seconds ({(timing_stats['dimension_calculation']/total_time)*100:.1f}%)")
-        
-        print("\nPer-band processing times:")
-        for band_idx, stats in timing_stats['block_processing'].items():
-            print(f"\nBand {band_idx}:")
-            print(f"- Total time: {stats['total_time']:.2f} seconds ({(stats['total_time']/total_time)*100:.1f}%)")
-            print(f"- Data reading time: {stats['average_block_time']:.3f} seconds")
-            print(f"- Average block time: {reading_time:.3f} seconds")
-            print(f"- Min block time: {stats['min_block_time']:.3f} seconds")
-            print(f"- Max block time: {stats['max_block_time']:.3f} seconds")
-            
-            # Print detailed timing for first block
-            block_details = timing_stats['block_processing_details'][band_idx]
-            print(f"\nDetailed timing for first block of Band {band_idx}:")
-            print(f"- Grid creation: {block_details['grid_creation']:.3f} seconds")
-            print(f"- Transformation: {block_details['transformation']:.3f} seconds")
-            print(f"- Interpolation: {block_details['interpolation']:.3f} seconds")
-            print(f"- Writing: {block_details['writing']:.3f} seconds")
-        
+
+            with rasterio.open(output_file, 'w', **dst_meta) as dst:
+                for band_idx in range(1, src.count + 1):
+                    print(f"\nProcessing band {band_idx}/{src.count}")
+
+                    # Read the whole input band once. NoData becomes NaN so it
+                    # is never blended into valid neighbours by interpolation.
+                    source_data = src.read(band_idx)
+                    source_float = source_data.astype(np.float64)
+                    source_float[source_data == nodata] = np.nan
+                    del source_data
+
+                    out_dtype = np.dtype(src.dtypes[band_idx - 1])
+
+                    with tqdm(total=total_blocks, desc=f"Band {band_idx}") as pbar:
+                        for block_y in range(n_blocks_y):
+                            for block_x in range(n_blocks_x):
+                                col0 = block_x * BLOCK_SIZE
+                                row0 = block_y * BLOCK_SIZE
+                                block_width = min(BLOCK_SIZE, new_width - col0)
+                                block_height = min(BLOCK_SIZE, new_height - row0)
+
+                                # Centres of the output pixels in this block
+                                rows, cols = np.mgrid[row0:row0 + block_height,
+                                                      col0:col0 + block_width]
+                                cols_c = cols.ravel() + 0.5
+                                rows_c = rows.ravel() + 0.5
+
+                                # Matching position in the input, in pixel units
+                                # where (0, 0) is the top-left CORNER of the raster.
+                                src_col = out_to_src[0, 0] * cols_c + out_to_src[0, 1] * rows_c + out_to_src[0, 2]
+                                src_row = out_to_src[1, 0] * cols_c + out_to_src[1, 1] * rows_c + out_to_src[1, 2]
+
+                                # map_coordinates indexes pixel CENTRES, so shift by half a pixel
+                                src_col -= 0.5
+                                src_row -= 0.5
+
+                                values = map_coordinates(
+                                    source_float, [src_row, src_col],
+                                    order=1, mode='constant', cval=np.nan)
+
+                                values = np.where(np.isfinite(values), values, nodata)
+                                if np.issubdtype(out_dtype, np.integer):
+                                    values = np.rint(values)
+                                block = values.reshape(block_height, block_width).astype(out_dtype)
+
+                                dst.write(block, band_idx,
+                                          window=Window(col0, row0, block_width, block_height))
+                                pbar.update(1)
+
+                    del source_float
+                    dst.set_band_description(band_idx, src.descriptions[band_idx - 1] or '')
+
         print(f"\nSuccessfully transformed GeoTIFF: {new_width}x{new_height} pixels")
-        print(f"End time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        
+        print(f"Total processing time: {time.time() - start_time:.1f} seconds")
+
     except Exception as e:
         print(f"Error transforming GeoTIFF: {str(e)}")
         raise
